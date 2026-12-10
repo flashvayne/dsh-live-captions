@@ -76,7 +76,8 @@ window.__ModuleLoader__.load({
         'downloadTitle': 'Downloading the speech recognition model',
         'downloadHint': 'About 230 MB, one time only. After that the audio is recognised on this machine — nothing is uploaded.',
         'minutes': 'Minutes',
-        'minutesHint': 'Opens a new session and sends the minutes request automatically',
+        'minutesHint': 'Generate minutes from this session (or the selected record)',
+        'minutesRecord': 'Minutes for selected record',
         'minutesAutoSendFailed': 'Auto-send failed; the prompt is filled in the composer — press Enter to send.',
         'minutesManualSend': 'The minutes prompt is ready in a new session — press Enter to send.',
         'minutesNoSession': 'Could not open a session directly; the prompt is on your clipboard.',
@@ -188,7 +189,8 @@ window.__ModuleLoader__.load({
         'downloadTitle': '正在下载语音识别模型',
         'downloadHint': '约 230 MB，只需要下载这一次；之后语音在这台机器上识别，不联网也不上传。',
         'minutes': '生成纪要',
-        'minutesHint': '自动新建会话并发送纪要请求',
+        'minutesHint': '从当前会话（或选中的记录）生成纪要',
+        'minutesRecord': '为选中记录生成纪要',
         'minutesAutoSendFailed': '自动发送失败，内容已填入输入框，请按回车发送。',
         'minutesManualSend': '已在新会话准备好纪要内容，请按回车发送。',
         'minutesNoSession': '无法直接打开新会话，提示词已复制到剪贴板。',
@@ -721,9 +723,19 @@ window.__ModuleLoader__.load({
       const liveListRef = useRef(null)
       const pipRef = useRef(null)
       // "Follow the newest line" is a per-list sticky decision: it stays on until
-      // the reader scrolls up, and any content change re-pins the view.
+      // the reader deliberately scrolls up, and any content change re-pins the view.
       const listPinnedRef = useRef(true)
       const livePinnedRef = useRef(true)
+      // A scroll event on its own must never stop the follow. A hidden panel, a
+      // re-laid-out row or a late translation fires scroll events whose metrics
+      // read "not at the bottom" without any reader input; treating those as a
+      // pause froze the transcript at its oldest line for the rest of a meeting
+      // (and a locked box had no way back, because the badge was hidden too).
+      // Only these timestamps may pause the follow.
+      const userScrollAtRef = useRef({ list: 0, live: 0, lyric: 0 })
+      // A pause lasts until the reader goes back to the bottom; it is never
+      // inferred from a scroll event after the gesture is over.
+      const userPausedRef = useRef({ list: false, live: false, lyric: false })
 
       // Keep the transcript pinned to the newest line; a new poll, a late
       // translation or a taller row all count as "something changed".
@@ -872,6 +884,36 @@ window.__ModuleLoader__.load({
       const save = useCallback((patch) => command({ action: 'settings', settings: patch }), [command])
 
       /**
+       * Generate minutes through the Host's own minutes pipeline (llm.minutes):
+       * the transcript is read from disk for any session, cleaned, structured
+       * and validated, then shown in the panel and saved to disk. This is the
+       * primary path for both the live session and a selected record. The
+       * prompt auto-send below stays as a fallback when this fails.
+       */
+      const generateMinutesFrom = useCallback(async (session) => {
+        const target = session !== undefined && session !== ''
+          ? session
+          : (recordsData?.sessionId ?? undefined)
+        const result = await command({ action: 'minutes', session: target })
+        if (result?.ok === true) {
+          setOpen(true)
+          setRecordsOpen(false)
+          return { ok: true, error: '' }
+        }
+        return { ok: false, error: String(result?.error ?? '') }
+      }, [command, recordsData?.sessionId])
+
+      /**
+       * A minutes failure that came from the model itself (timeout, truncated
+       * output, thinking-only reply, nothing to summarise) must not fall back to
+       * auto-send: that path would hand the same transcript to the same model
+       * and wait through the same deadline again. Only "the pipeline itself is
+       * unavailable" is worth the degraded route.
+       */
+      const worthFallback = (error) =>
+        error === '' || !/纪要|超时|截断|思考过程|没有可总结|没有返回任何内容/.test(error)
+
+      /**
        * "Generate minutes" creates a fresh Session over the wire, sends the
        * transcript plus minutes prompt into it through the same Remote
        * `session/prompt` channel the chat composer uses (see
@@ -879,10 +921,18 @@ window.__ModuleLoader__.load({
        * the AI starts replying without any manual Enter. On failure the
        * prompt is pre-filled (and copied) so no work is lost.
        */
-      const openMinutesSession = useCallback(async () => {
+      const openMinutesSession = useCallback(async (session) => {
         let prompt = ''
+        let target = session
         try {
-          const response = await fetch(`${API}/minutes-prompt`, { headers: { accept: 'application/json' } })
+          const params = new URLSearchParams()
+          if (target !== undefined && target !== '') {
+            params.set('session', target)
+          } else {
+            target = recordsData?.sessionId ?? undefined
+            if (target !== undefined && target !== '') params.set('session', target)
+          }
+          const response = await fetch(`${API}/minutes-prompt${params.toString() ? `?${params}` : ''}`, { headers: { accept: 'application/json' } })
           const payload = await response.json().catch(() => null)
           if (!payload?.ok) {
             setNotice(payload?.error ?? '生成纪要提示词失败')
@@ -1070,31 +1120,48 @@ window.__ModuleLoader__.load({
         })
       }
 
-      /** Follow the newest line unless the reader scrolled up inside the box. */
-      const onLyricScroll = () => {
-        const body = lyricBodyRef.current
-        if (body === null) return
-        const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 24
-        pinnedRef.current = atBottom
-        setPinned(atBottom)
+      /**
+       * One rule for every transcript list: follow the newest line, and pause only
+       * while the reader is deliberately reading history. A pause is sticky until
+       * the reader returns to the bottom, so nothing can leave a live transcript
+       * frozen: a scroll event that no gesture produced always snaps back.
+       */
+      const applyFollow = (node, key, pinnedRef, setPinned) => {
+        if (node === null) return
+        const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 24
+        if (atBottom) {
+          userPausedRef.current[key] = false
+          if (!pinnedRef.current) {
+            pinnedRef.current = true
+            if (setPinned !== null) setPinned(true)
+          }
+          return
+        }
+        const gesture = Date.now() - userScrollAtRef.current[key] < 1500
+        if (gesture) userPausedRef.current[key] = true
+        const paused = userPausedRef.current[key] === true
+        if (!paused) node.scrollTop = node.scrollHeight
+        if (pinnedRef.current !== !paused) {
+          pinnedRef.current = !paused
+          if (setPinned !== null) setPinned(!paused)
+        }
       }
+
+      /** Record a deliberate reader gesture; only these may pause the follow. */
+      const markUserScroll = (key) => () => { userScrollAtRef.current[key] = Date.now() }
+
+      /** Follow the newest line unless the reader scrolled up inside the box. */
+      const onLyricScroll = () => applyFollow(lyricBodyRef.current, 'lyric', pinnedRef, setPinned)
 
       /** Same rule for the panel list and the detached window. */
-      const onListScroll = () => {
-        const list = listRef.current
-        if (list === null) return
-        listPinnedRef.current = list.scrollHeight - list.scrollTop - list.clientHeight < 24
-      }
+      const onListScroll = () => applyFollow(listRef.current, 'list', listPinnedRef, null)
 
-      const onLiveScroll = () => {
-        const list = liveListRef.current
-        if (list === null) return
-        livePinnedRef.current = list.scrollHeight - list.scrollTop - list.clientHeight < 24
-      }
+      const onLiveScroll = () => applyFollow(liveListRef.current, 'live', livePinnedRef, null)
 
       const scrollToLatest = () => {
         const body = lyricBodyRef.current
         if (body === null) return
+        userPausedRef.current.lyric = false
         pinnedRef.current = true
         setPinned(true)
         body.scrollTop = body.scrollHeight
@@ -1330,10 +1397,20 @@ window.__ModuleLoader__.load({
       }, [])
 
       // Keep the viewport pinned to the newest line while the reader stays at the bottom.
+      // Two frames: the first pass scrolls the text that is already laid out, the
+      // second catches rows that only reach their final height after wrapping.
       useEffect(() => {
         const body = lyricBodyRef.current
-        if (body === null || !pinnedRef.current) return
+        if (body === null || !pinnedRef.current) return undefined
         body.scrollTop = body.scrollHeight
+        let second = 0
+        const first = requestAnimationFrame(() => {
+          second = requestAnimationFrame(() => {
+            const node = lyricBodyRef.current
+            if (node !== null && pinnedRef.current) node.scrollTop = node.scrollHeight
+          })
+        })
+        return () => { cancelAnimationFrame(first); cancelAnimationFrame(second) }
       }, [entries])
 
       return h('div', { className: 'mc-root' }, [
@@ -1351,12 +1428,12 @@ window.__ModuleLoader__.load({
           onPointerMove: lyricLocked ? undefined : moveDrag,
           onPointerUp: lyricLocked ? undefined : endDrag,
         }, [
-          !lyricLocked && !pinned
-            ? h('button', {
+          pinned
+            ? null
+            : h('button', {
                 className: 'mc-lyric-badge', key: 'history', type: 'button',
                 onClick: scrollToLatest, title: t('backToLive'),
-              }, `↓ ${t('backToLive')}`)
-            : null,
+              }, `↓ ${t('backToLive')}`),
           lyricLocked ? null : h('div', { className: 'mc-lyric-tools', key: 'tools' }, [
             h('button', {
               className: 'mc-lyric-tool', key: 'font-down', type: 'button',
@@ -1402,6 +1479,7 @@ window.__ModuleLoader__.load({
           h('div', {
             className: 'mc-lyric-body', key: 'body',
             ref: lyricBodyRef, onScroll: onLyricScroll,
+            onWheel: markUserScroll('lyric'), onTouchMove: markUserScroll('lyric'),
           },
             entries.length === 0
               ? h('div', { className: 'mc-line mc-line-source', key: 'listening' },
@@ -1450,7 +1528,7 @@ window.__ModuleLoader__.load({
               onClick: () => setLiveOpen(false), 'aria-label': t('close'), title: t('close'),
             }, '×'),
           ]),
-          h('div', { className: 'mc-records-list', key: 'list', ref: liveListRef, onScroll: onLiveScroll },
+          h('div', { className: 'mc-records-list', key: 'list', ref: liveListRef, onScroll: onLiveScroll, onWheel: markUserScroll('live') },
             entries.length === 0
               ? h('div', { className: 'mc-empty', key: 'empty' }, running ? t('listening') : t('emptyTranscript'))
               : entries.slice(-200).map((entry) => h('div', { className: 'mc-record', key: entry.seq }, [
@@ -1535,6 +1613,16 @@ window.__ModuleLoader__.load({
                 })
               },
             }, deleteArmed ? t('confirmDelete') : t('deleteRecord')),
+            h('button', {
+              className: 'mc-ghost-btn', key: 'minutes', type: 'button',
+              disabled: busy !== '' || recordsData?.sessionId == null || (recordsData?.records?.entries ?? []).length === 0,
+              title: t('minutesRecord'), 'aria-label': t('minutesRecord'),
+              onClick: () => {
+                void generateMinutesFrom(recordsData.sessionId).then((result) => {
+                  if (!result.ok && worthFallback(result.error)) void openMinutesSession(recordsData.sessionId)
+                })
+              },
+            }, t('minutesRecord')),
             h('button', {
               className: 'mc-ghost-btn', key: 'copy', type: 'button',
               disabled: (recordsData?.records?.entries ?? []).length === 0,
@@ -1754,7 +1842,7 @@ window.__ModuleLoader__.load({
                     ? h('div', { className: 'mc-empty', key: 'detached' }, t('transcriptDetached'))
                     : entries.length === 0
                     ? h('div', { className: 'mc-empty', key: 'empty' }, running ? t('listening') : t('emptyTranscript'))
-                    : h('div', { className: 'mc-list', key: 'list', ref: listRef, onScroll: onListScroll }, entries.slice(-40).map((entry) =>
+                    : h('div', { className: 'mc-list', key: 'list', ref: listRef, onScroll: onListScroll, onWheel: markUserScroll('list') }, entries.slice(-40).map((entry) =>
                       h('div', {
                         className: `mc-tr-row${entry.live ? ' mc-tr-live' : ''}`, key: entry.seq,
                       }, [
@@ -1999,7 +2087,11 @@ window.__ModuleLoader__.load({
                 className: 'mc-fbtn', key: 'minutes', type: 'button',
                 title: t('minutesHint'), 'aria-label': t('minutesHint'),
                 disabled: busy !== '' || (state?.totalEntries ?? 0) === 0,
-                onClick: () => void openMinutesSession(),
+                onClick: () => {
+                  void generateMinutesFrom(undefined).then((result) => {
+                    if (!result.ok && worthFallback(result.error)) void openMinutesSession()
+                  })
+                },
               }, t('minutes')),
               h('button', {
                 className: 'mc-fbtn', key: 'records', type: 'button',
