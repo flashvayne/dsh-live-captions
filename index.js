@@ -459,7 +459,7 @@ export function apply(ctx, config) {
           return { ok: true, summary: lines.join('\n'), path: `~/.dsh/live-captions/sessions/${sessionId}/transcript.jsonl` }
         }
         if (action === 'minutes') {
-          const result = await controller.generateMinutes({ title: input.title })
+          const result = await controller.generateMinutes({ title: input.title, session: input.session })
           return {
             ok: true,
             summary: `已生成会议纪要并保存到 ${result.path}`,
