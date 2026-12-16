@@ -1,13 +1,15 @@
 - insert:
     # Local speech recognition (SenseVoiceSmall + Silero VAD) on this machine.
     # These rows come from the dsh installation, so the bundle declares no
-    # dependency on them. Do not also enable the shipped "Voice input" bundle:
-    # both rows register the same speech service and the second one fails.
-    - id: live-captions-stt
+    # dependency on them. The ids deliberately match the official voice-input
+    # bundle's rows: on a host where they are already composed, this insert
+    # replaces that row (one service, one provider) instead of registering a
+    # duplicate; on a host without them it adds the rows fresh.
+    - id: speech-to-text
       name: '@deepseek-ai/dsh-experimental-speech-to-text'
       config:
         defaultProvider: sensevoice-local
-    - id: live-captions-sensevoice
+    - id: speech-to-text-sensevoice
       name: '@deepseek-ai/dsh-experimental-speech-to-text-sensevoice'
       config:
         dataRoot: !!js dshHomePath('speech-to-text', 'sensevoice')

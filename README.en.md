@@ -52,7 +52,7 @@ Real-time multilingual subtitles from the audio your computer plays and your mic
 
 Linux is not supported yet: pressing "Start" there returns an explanation. The panel, translation, minutes and records are platform-neutral.
 
-Disable the bundled (or any other) **Voice input** plugin before enabling this one: both register the same speech service, and whichever starts second fails.
+**Coexists with the bundled Voice input plugin**: the patch takes over the host's speech-to-text rows under the same ids (overriding their config instead of registering a second service), so the two never compete for the same service.
 
 ## Installation
 
@@ -201,7 +201,7 @@ Earlier versions wrote to `~/.dsh/meeting-captions`; on the first start after up
 ## Troubleshooting
 
 **The panel says "speech recognition service not loaded" and Start does nothing.**
-The host did not load the speech-to-text service. Check that the plugin is enabled (its patch inserts both rows) and disable the bundled Voice input plugin — the two compete for the same service.
+The host did not load the speech-to-text service. Check that the plugin is enabled (its patch inserts or takes over both rows).
 
 **The recognition model downloads slowly or fails.**
 The error names the full URL it was fetching, which tells you whether the network, the mirror or an interception is at fault. The download only happens once; after an interruption, re-enabling the plugin (or calling the `live_captions` tool's `prepare`) continues it.
